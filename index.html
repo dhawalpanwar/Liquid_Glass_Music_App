@@ -26,7 +26,7 @@ h1{font-size:34px;margin-bottom:14px}
 #mini{display:flex;align-items:center;gap:10px;padding:8px;border-radius:28px;cursor:pointer}
 #mini img{width:44px;height:44px;border-radius:12px;object-fit:cover}
 nav{display:flex;padding:7px;border-radius:32px}
-nav button{flex:1;padding:10px;border-radius:24px}
+nav button{flex:1;font-size:13px;padding:10px 2px;border-radius:24px}
 nav .active{background:rgba(255,255,255,.12)}
 #now{position:fixed;inset:0;background:#0b0b10;overflow:auto}
 #bg{position:fixed;inset:-80px;background-size:cover;background-position:center;filter:blur(70px) brightness(.45)}
@@ -35,6 +35,13 @@ nav .active{background:rgba(255,255,255,.12)}
 .row{display:flex;align-items:center;justify-content:space-between}
 #seek{width:100%;accent-color:#fff}
 .big{font-size:44px;min-width:72px;height:72px}
+.chips{display:flex;gap:8px;margin-bottom:12px}
+.chips button,.pill{padding:8px 16px;border-radius:20px;background:#ffffff14}
+.chips .active{background:#fa2d48;color:#fff}
+.song img:not([src]),.song img[src=""],#mini img[src=""],#cover[src=""]{visibility:hidden}
+#ytbox{position:fixed;z-index:5;background:#000;border-radius:14px;overflow:hidden}
+#ytbox iframe{width:100%;height:100%;border:0}
+body.yt main{padding-bottom:420px}
 dialog{margin:auto;width:min(90%,340px);padding:20px;border-radius:24px;color:#fff;background:#24242c;border:1px solid #fff3}
 dialog::backdrop{background:#0009}
 dialog button{display:block;width:100%;text-align:left;padding:11px 0}
@@ -44,6 +51,12 @@ dialog button{display:block;width:100%;text-align:left;padding:11px 0}
 <body>
 <main>
   <h1 id="title">Trending</h1>
+  <div id="sources" class="chips">
+    <button data-src="audius" class="active">Audius</button>
+    <button data-src="yt">YouTube</button>
+    <button id="key" hidden>API key</button>
+  </div>
+  <div id="add" hidden><label class="pill">＋ Phone/PC se gaane jodo<input id="files" type="file" accept="audio/*" multiple hidden></label></div>
   <input id="search" class="field glass" type="search" placeholder="Songs, artists" aria-label="Search">
   <form id="create" hidden><input id="newName" class="field glass" placeholder="New playlist name + Enter" aria-label="New playlist name"></form>
   <p id="status" class="muted"></p>
@@ -61,6 +74,7 @@ dialog button{display:block;width:100%;text-align:left;padding:11px 0}
     <button data-tab="search" class="active">🔍 Search</button>
     <button data-tab="fav">♥ Favourites</button>
     <button data-tab="lists">☰ Playlists</button>
+    <button data-tab="mine">♫ My Songs</button>
   </nav>
 </div>
 
@@ -88,6 +102,8 @@ dialog button{display:block;width:100%;text-align:left;padding:11px 0}
   </div>
 </div>
 
+<div id="ytbox" hidden><div id="yt"></div></div>
+
 <dialog id="picker">
   <h3>Add to playlist</h3>
   <div id="choices"></div>
@@ -100,7 +116,7 @@ const API = 'https://api.audius.co/v1', APP = 'app_name=LiquidMusic';
 const $ = id => document.getElementById(id);
 const all = s => document.querySelectorAll(s);
 const load = k => { try { return JSON.parse(localStorage.getItem(k)) || [] } catch { return [] } };
-const save = () => { try { localStorage.setItem('fav', JSON.stringify(favs)); localStorage.setItem('lists', JSON.stringify(lists)) } catch {} };
+const save = () => { try { localStorage.setItem('fav', JSON.stringify(favs)); localStorage.setItem('lists', JSON.stringify(lists)); localStorage.setItem('mine', JSON.stringify(mine)) } catch {} };
 
 let favs = load('fav'), lists = load('lists');
 let tab = 'search', open = null, results = [], status = '';
@@ -108,6 +124,87 @@ let queue = [], order = [], at = 0, shuffle = false, repeat = 0; // 0 off, 1 all
 let adding = null, timer, request = 0, seeking = false;
 const audio = new Audio();
 const current = () => queue[order[at]];
+let source = 'audius', mine = load('mine'), ytPlayer = null, ytReady = null, blobUrl = '';
+const isYT = () => current()?.src === 'yt';
+const getKey = () => { try { return localStorage.getItem('ytkey') || '' } catch { return '' } };
+function askKey() {
+  const k = prompt('YouTube Data API key paste karo (sirf is browser mein save hogi):', getKey());
+  if (k !== null) try { localStorage.setItem('ytkey', k.trim()) } catch {}
+  return getKey();
+}
+const decode = s => new DOMParser().parseFromString(s, 'text/html').body.textContent;
+
+/* Songs added from this device are kept in IndexedDB */
+function db(mode, action) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('music', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('files');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const tx = open.result.transaction('files', mode);
+      const req = action(tx.objectStore('files'));
+      tx.oncomplete = () => { open.result.close(); resolve(req.result); };
+      tx.onerror = tx.onabort = () => { open.result.close(); reject(tx.error); };
+    };
+  });
+}
+async function addFiles(files) {
+  for (const f of files) {
+    const id = 'local-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+    try {
+      await db('readwrite', st => st.put(f, id));
+      mine.push({ id, title: f.name.replace(/\.[^.]+$/, ''), artist: 'My Songs', art: '', src: 'local' });
+    } catch { alert('Save nahi ho paya: ' + f.name); }
+  }
+  save(); render();
+}
+function removeSong(t) {
+  db('readwrite', st => st.delete(t.id)).catch(() => {});
+  const keep = x => x.id !== t.id;
+  mine = mine.filter(keep); favs = favs.filter(keep);
+  lists.forEach(l => l.tracks = l.tracks.filter(keep));
+  save(); render();
+}
+
+/* Official YouTube player, always visible while it plays */
+function loadYT() {
+  return ytReady ||= new Promise((resolve, reject) => {
+    window.onYouTubeIframeAPIReady = () => {
+      const player = new YT.Player('yt', {
+        width: '100%', height: '100%', playerVars: { playsinline: 1, rel: 0 },
+        events: {
+          onReady: () => { ytPlayer = player; resolve(player); },
+          onStateChange: e => { if (e.data === YT.PlayerState.ENDED) ended(); player_(); },
+          onError: () => { status = 'Ye video yahan play nahi ho sakta, agla chala rahe hain.'; render(); next(true); }
+        }
+      });
+    };
+    const script = el('script', { src: 'https://www.youtube.com/iframe_api' });
+    script.onerror = () => { ytReady = null; reject(); };
+    document.head.append(script);
+  });
+}
+function placeYT() {
+  const box = $('ytbox'), show = isYT();
+  box.hidden = !show;
+  document.body.classList.toggle('yt', show);
+  $('cover').style.visibility = show ? 'hidden' : '';
+  if (!show) return;
+  let r;
+  if (!$('now').hidden) r = $('cover').getBoundingClientRect();
+  else {
+    const width = Math.min(356, innerWidth - 24);
+    r = { width, height: 200, left: (innerWidth - width) / 2, top: $('dock').getBoundingClientRect().top - 200 };
+  }
+  Object.assign(box.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: Math.max(200, r.height) + 'px' });
+}
+
+/* One set of controls for both players */
+const paused = () => isYT() ? ytPlayer?.getPlayerState?.() !== 1 : audio.paused;
+const now = () => isYT() ? ytPlayer?.getCurrentTime?.() || 0 : audio.currentTime;
+const total = () => isYT() ? ytPlayer?.getDuration?.() || 0 : audio.duration;
+const seekTo = s => isYT() ? ytPlayer?.seekTo(s, true) : audio.currentTime = s;
+function ended() { if (repeat === 2) { seekTo(0); isYT() ? ytPlayer.playVideo() : audio.play(); } else next(true); }
 const isFav = t => favs.some(x => x.id === t.id);
 
 function el(tag, props = {}, ...children) {
@@ -117,19 +214,27 @@ function el(tag, props = {}, ...children) {
 }
 
 async function fetchSongs(q) {
-  const id = ++request;
+  const id = ++request, from = source;
+  results = [];
+  if (from === 'yt' && !getKey()) { status = 'YouTube ke liye "API key" dabao.'; render(); return; }
+  if (from === 'yt' && !q) { status = 'Gaane ka naam likhkar Enter dabao.'; render(); return; }
   status = 'Loading...'; render();
   try {
-    const url = q ? `${API}/tracks/search?query=${encodeURIComponent(q)}&${APP}` : `${API}/tracks/trending?${APP}`;
+    const url = from === 'yt'
+      ? `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoCategoryId=10&videoEmbeddable=true&maxResults=25&q=${encodeURIComponent(q)}&key=${encodeURIComponent(getKey())}`
+      : q ? `${API}/tracks/search?query=${encodeURIComponent(q)}&${APP}` : `${API}/tracks/trending?${APP}`;
     const res = await fetch(url);
     if (!res.ok) throw new Error(res.status);
-    const { data } = await res.json();
+    const json = await res.json();
     if (id !== request) return;
-    results = data.map(t => ({ id: t.id, title: t.title, artist: t.user?.name || '', art: t.artwork?.['480x480'] || '' }));
+    results = from === 'yt'
+      ? json.items.map(v => ({ id: v.id.videoId, title: decode(v.snippet.title), artist: decode(v.snippet.channelTitle), art: v.snippet.thumbnails.medium?.url || '', src: 'yt' }))
+      : json.data.map(t => ({ id: t.id, title: t.title, artist: t.user?.name || '', art: t.artwork?.['480x480'] || '', src: 'audius',
+          dl: !!t.is_downloadable && !t.is_download_gated && !t.is_stream_gated }));
     status = results.length ? '' : 'Kuch nahi mila.';
   } catch {
     if (id !== request) return;
-    status = 'Gaane load nahi hue. Internet check karke page refresh karo.';
+    status = from === 'yt' ? 'YouTube search nahi hua. API key check karo, ya aaj ki limit khatam ho gayi.' : 'Gaane load nahi hue. Internet check karke page refresh karo.';
   }
   render();
 }
@@ -146,18 +251,38 @@ function makeOrder(start) {
   at = 0;
 }
 
-function start() {
+async function start() {
   const t = current();
-  audio.src = `${API}/tracks/${t.id}/stream?${APP}`;
-  audio.play().catch(() => {});
+  audio.pause(); audio.removeAttribute('src');
+  ytPlayer?.stopVideo();
+  if (blobUrl) { URL.revokeObjectURL(blobUrl); blobUrl = ''; }
   if ('mediaSession' in navigator) {
     navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.artist, artwork: t.art ? [{ src: t.art }] : [] });
   }
   render();
+  try {
+    if (t.src === 'yt') {
+      const p = await loadYT();
+      if (current() === t) p.loadVideoById(t.id);
+    } else {
+      let url = `${API}/tracks/${t.id}/stream?${APP}`;
+      if (t.src === 'local') {
+        const file = await db('readonly', st => st.get(t.id));
+        if (current() !== t) return;
+        url = blobUrl = URL.createObjectURL(file);
+      }
+      audio.src = url;
+      await audio.play();
+    }
+  } catch {}
 }
 
 function play(songs, i) { queue = [...songs]; makeOrder(i); start(); }
-function toggle() { if (current()) audio.paused ? audio.play().catch(() => {}) : audio.pause(); }
+function toggle() {
+  if (!current()) return;
+  if (isYT()) paused() ? ytPlayer?.playVideo() : ytPlayer?.pauseVideo();
+  else audio.paused ? audio.play().catch(() => {}) : audio.pause();
+}
 function next(auto) {
   if (!current()) return;
   if (at < order.length - 1) at++;
@@ -167,7 +292,7 @@ function next(auto) {
 }
 function prev() {
   if (!current()) return;
-  if (audio.currentTime > 3 || at === 0) audio.currentTime = 0;
+  if (now() > 3 || at === 0) seekTo(0);
   else { at--; start(); }
 }
 
@@ -206,6 +331,8 @@ function row(t, i, songs, playlist) {
     playlist
       ? button('✕', 'Remove', () => { playlist.tracks = playlist.tracks.filter(x => x.id !== t.id); save(); render(); })
       : button('＋', 'Add to playlist', () => pick(t)));
+  if (t.dl) div.append(button('⬇', 'Download', () => window.open(`${API}/tracks/${t.id}/download?${APP}`, '_blank', 'noopener')));
+  if (tab === 'mine') div.append(button('🗑', 'Delete from device', () => removeSong(t)));
   div.onclick = () => play(songs, i);
   div.onkeydown = e => { if (e.key === 'Enter' && e.target === div) play(songs, i); };
   return div;
@@ -213,8 +340,10 @@ function row(t, i, songs, playlist) {
 
 function render() {
   const playlist = tab === 'lists' && lists.find(l => l.name === open);
-  $('title').textContent = tab === 'fav' ? 'Favourites' : tab === 'lists' ? (playlist ? playlist.name : 'Playlists') : $('search').value ? 'Search' : 'Trending';
-  $('search').hidden = tab !== 'search';
+  $('title').textContent = tab === 'mine' ? 'My Songs' : tab === 'fav' ? 'Favourites' : tab === 'lists' ? (playlist ? playlist.name : 'Playlists') : $('search').value || source === 'yt' ? 'Search' : 'Trending';
+  $('search').hidden = $('sources').hidden = tab !== 'search';
+  $('add').hidden = tab !== 'mine';
+  $('key').hidden = source !== 'yt';
   $('create').hidden = tab !== 'lists' || !!playlist;
   $('status').textContent = tab === 'search' ? status : tab === 'fav' && !favs.length ? 'Heart dabao, gaane yahan aayenge.' : '';
   let rows;
@@ -228,20 +357,22 @@ function render() {
       return d;
     });
   } else {
-    const songs = playlist ? playlist.tracks : tab === 'fav' ? favs : results;
+    const songs = playlist ? playlist.tracks : tab === 'fav' ? favs : tab === 'mine' ? mine : results;
     rows = songs.map((t, i) => row(t, i, songs, playlist));
   }
   $('list').replaceChildren(...rows);
   player();
 }
 
+const player_ = () => player();
 function player() {
   const t = current();
   $('mini').hidden = !t;
-  all('.toggle').forEach(b => b.textContent = audio.paused ? '▶' : '⏸');
+  all('.toggle').forEach(b => b.textContent = paused() ? '▶' : '⏸');
   $('shuffle').classList.toggle('active', shuffle);
   $('repeat').classList.toggle('active', repeat > 0);
   $('repeat').textContent = repeat === 2 ? '🔂︎' : '🔁︎';
+  placeYT();
   if (!t) return;
   $('miniArt').src = $('cover').src = t.art;
   $('bg').style.backgroundImage = `url("${t.art}")`;
@@ -251,19 +382,31 @@ function player() {
 }
 
 const time = s => isFinite(s) ? Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0') : '0:00';
-audio.ontimeupdate = () => {
-  $('seek').max = audio.duration || 1;
-  if (!seeking) $('seek').value = audio.currentTime;
-  $('pos').textContent = time(audio.currentTime);
-  $('dur').textContent = time(audio.duration);
-};
+setInterval(() => {
+  const length = total() || 0;
+  $('seek').max = length || 1;
+  if (!seeking) $('seek').value = now();
+  $('pos').textContent = time(now());
+  $('dur').textContent = time(length);
+}, 500);
 audio.onplay = audio.onpause = player;
-audio.onended = () => { if (repeat === 2) { audio.currentTime = 0; audio.play(); } else next(true); };
-audio.onerror = () => { status = 'Ye gaana play nahi ho paya.'; tab = 'search'; render(); };
+audio.onended = ended;
+audio.onerror = () => { if (!audio.getAttribute('src')) return; status = 'Ye gaana play nahi ho paya.'; render(); };
 
 $('seek').oninput = () => seeking = true;
-$('seek').onchange = () => { audio.currentTime = $('seek').value; seeking = false; };
-$('search').oninput = e => { clearTimeout(timer); timer = setTimeout(() => fetchSongs(e.target.value.trim()), 400); };
+$('seek').onchange = () => { seekTo(Number($('seek').value)); seeking = false; };
+// YouTube allows few searches per day, so it searches only on Enter
+$('search').oninput = e => { clearTimeout(timer); if (source === 'audius') timer = setTimeout(() => fetchSongs(e.target.value.trim()), 400); };
+$('search').onkeydown = e => { if (e.key === 'Enter') { clearTimeout(timer); fetchSongs(e.target.value.trim()); } };
+all('[data-src]').forEach(b => b.onclick = () => {
+  source = b.dataset.src; clearTimeout(timer);
+  all('[data-src]').forEach(x => x.classList.toggle('active', x === b));
+  fetchSongs($('search').value.trim());
+});
+$('key').onclick = () => { askKey(); fetchSongs($('search').value.trim()); };
+$('files').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
+window.onresize = placeYT;
+$('now').onscroll = placeYT;
 all('nav button').forEach(b => b.onclick = () => {
   tab = b.dataset.tab; open = null;
   all('nav button').forEach(x => x.classList.toggle('active', x === b));
@@ -274,8 +417,8 @@ all('.next').forEach(b => b.onclick = e => { e.stopPropagation(); next(); });
 $('prev').onclick = prev;
 $('shuffle').onclick = () => { shuffle = !shuffle; if (current()) makeOrder(order[at]); player(); };
 $('repeat').onclick = () => { repeat = (repeat + 1) % 3; player(); };
-$('mini').onclick = () => $('now').hidden = false;
-$('close').onclick = () => $('now').hidden = true;
+$('mini').onclick = () => { $('now').hidden = false; placeYT(); };
+$('close').onclick = () => { $('now').hidden = true; placeYT(); };
 $('nowFav').onclick = () => toggleFav(current());
 $('nowAdd').onclick = () => pick(current());
 $('cancel').onclick = () => $('picker').close();
